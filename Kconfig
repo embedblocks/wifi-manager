@@ -217,6 +217,17 @@ menu "WiFi Manager"
             Prefix prepended to the MAC suffix to form the BLE advertisement
             name. E.g. "PROV_" + "AABBCC" = "PROV_AABBCC".
 
+    config WIFI_PROV_CONNECT_ATTEMPTS
+        int "Connection attempts before provisioning reports failure"
+        range 0 20
+        default 5
+        help
+            During provisioning, the number of failed connections with the
+            received credentials after which the attempt is reported to the
+            phone app as failed and the session restarts. 0 retries until
+            WIFI_PROV_TIMEOUT_MS and reports nothing for disconnect reasons
+            such as AUTH_EXPIRE (behaviour of 0.4.1 and earlier).
+
     config WIFI_PROV_TIMEOUT_MS
         int "Provisioning attempt timeout in milliseconds (0 = no timeout)"
         default 120000

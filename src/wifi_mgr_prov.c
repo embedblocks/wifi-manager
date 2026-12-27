@@ -138,6 +138,9 @@ _Static_assert(
 /* Forward declaration for use in prov event handler */
 static void prov_mgr_safe_deinit(void);
 
+/* How long a failed attempt stays up so the phone app can read the status. */
+#define WIFI_PROV_FAIL_REPORT_MS 3000
+
 /* ── Provisioning event handler ──────────────────────────────────────────── */
 
 static void wifi_mgr_prov_event_handler(void *arg,
@@ -169,6 +172,18 @@ static void wifi_mgr_prov_event_handler(void *arg,
                    ? sizeof(sta->password) : sizeof(CTX->held_password) - 1);
         CTX->held_confirmed = false;
         CTX->held_valid     = (CTX->held_ssid[0] != '\0');
+        /* New credentials sent within the failure-report delay: the pending
+         * prov_timer belongs to the previous attempt and must not end this
+         * one. Give it the normal timeout instead. */
+        if (xTimerGetPeriod(CTX->prov_timer) ==
+            pdMS_TO_TICKS(WIFI_PROV_FAIL_REPORT_MS)) {
+            if (CTX->config.prov_timeout_ms > 0) {
+                xTimerChangePeriod(CTX->prov_timer,
+                                   pdMS_TO_TICKS(CTX->config.prov_timeout_ms), 0);
+            } else {
+                xTimerStop(CTX->prov_timer, 0);
+            }
+        }
         ESP_LOGI(TAG, "Credentials received for SSID: %s (held until connection "
                       "is confirmed)", CTX->held_ssid);
         break;
@@ -213,9 +228,14 @@ static void wifi_mgr_prov_event_handler(void *arg,
         network_prov_wifi_sta_fail_reason_t *reason = (network_prov_wifi_sta_fail_reason_t *)event_data;
         ESP_LOGE(TAG, "Provisioning credential failure, reason: %s",
                  (*reason == NETWORK_PROV_WIFI_STA_AUTH_ERROR)
-                     ? "Auth error (wrong password?)"
+                     ? "handshake failed (wrong password, weak signal or power supply)"
                      : "AP not found");
-        xTaskNotify(CTX->task_handle, NOTIFY_PROV_FAILED, eSetBits);
+        /* Do not stop the session at once: the phone app polls for the
+         * status, and stopping drops its BLE link before it can read the
+         * failure. prov_timer (re-armed with the normal period on the next
+         * start) sends NOTIFY_PROV_FAILED after the report delay. */
+        xTimerChangePeriod(CTX->prov_timer,
+                           pdMS_TO_TICKS(WIFI_PROV_FAIL_REPORT_MS), 0);
         break;
     }
 
@@ -461,7 +481,8 @@ esp_err_t wifi_mgr_prov_start(void)
             return ret;
         }
         if (CTX->config.prov_timeout_ms > 0) {
-            xTimerStart(CTX->prov_timer, 0);
+            xTimerChangePeriod(CTX->prov_timer,
+                               pdMS_TO_TICKS(CTX->config.prov_timeout_ms), 0);
         }
         wifi_mgr_events_post(WIFI_MGR_EVENT_PROVISIONING_STARTED, NULL, 0);
         ESP_LOGI(TAG, "BLE provisioning restarted in place (timeout: %"PRIu32" ms)",
@@ -565,6 +586,12 @@ esp_err_t wifi_mgr_prov_start(void)
     network_prov_mgr_config_t prov_cfg = {
         .scheme               = network_prov_scheme_ble,
         .scheme_event_handler = NETWORK_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM,
+        /* Fail an attempt after this many disconnects. With 0 (0.4.1 and
+         * earlier) network_provisioning reconnects forever on reasons such as
+         * 2 (AUTH_EXPIRE) and 4, and the phone app is never told anything. */
+        .network_prov_wifi_conn_cfg = {
+            .wifi_conn_attempts = CONFIG_WIFI_PROV_CONNECT_ATTEMPTS,
+        },
     };
 
     esp_err_t ret = network_prov_mgr_init(prov_cfg);
@@ -630,7 +657,8 @@ esp_err_t wifi_mgr_prov_start(void)
 
     /* Start prov timeout timer (only if timeout > 0) */
     if (CTX->config.prov_timeout_ms > 0) {
-        xTimerStart(CTX->prov_timer, 0);
+        xTimerChangePeriod(CTX->prov_timer,
+                           pdMS_TO_TICKS(CTX->config.prov_timeout_ms), 0);
     }
 
     wifi_mgr_events_post(WIFI_MGR_EVENT_PROVISIONING_STARTED, NULL, 0);

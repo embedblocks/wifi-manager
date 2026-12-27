@@ -251,6 +251,9 @@ typedef struct {
     bool     initialized;
     bool     started;
     bool     stop_requested;
+    volatile bool rebooting;    /**< wifi_mgr_reboot_into_setup() is restarting
+                                 *  the chip: the manager task parks instead of
+                                 *  reacting to Wi-Fi shutting down. */
 } wifi_mgr_ctx_t;
 
 /* ── Global singleton ────────────────────────────────────────────────────── */

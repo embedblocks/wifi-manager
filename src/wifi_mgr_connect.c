@@ -19,6 +19,8 @@ void wifi_mgr_connect_attempt(void)
 {
     const ap_info_t *ap = &CTX->connect_list[CTX->connect_list_index];
 
+    CTX->attempt_joined = false;
+
     /* Safe point for a deferred wipe of an unverified password left in the
      * driver's NVS by a failed provisioning session: the station is not
      * connected here, and this is normally seconds after the failure — the

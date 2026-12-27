@@ -260,6 +260,8 @@ typedef struct {
     volatile bool drop_pending;    /**< Edge: a disconnect still has to be carried
                                     *  out, even if reconnect() followed at once */
 
+    volatile bool attempt_joined; /**< Current attempt reached STA_CONNECTED.
+                                   *  Set by the event task; for logging only. */
     volatile bool rebooting;    /**< wifi_mgr_reboot_into_setup() is restarting
                                  *  the chip: the manager task parks instead of
                                  *  reacting to Wi-Fi shutting down. */

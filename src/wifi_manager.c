@@ -171,8 +171,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         break;
 
     case WIFI_EVENT_STA_CONNECTED:
-        /* Intentional no-op — wait for IP_EVENT_STA_GOT_IP.
-         * Association alone does not mean we have a usable link. */
+        /* Not a usable link yet — wait for IP_EVENT_STA_GOT_IP. Recorded only
+         * so that a failed attempt can say how far it got. */
+        CTX->attempt_joined = true;
         break;
 
     case WIFI_EVENT_STA_DISCONNECTED:
@@ -257,6 +258,46 @@ static void on_connect_success(void)
     ESP_LOGI(TAG, "Connected: SSID=%s channel=%u", ssid, primary);
 }
 
+/* How long to wait for the driver to report a disconnect we asked for. */
+#define WIFI_MGR_DISC_EVENT_WAIT_MS 800
+
+/**
+ * @brief Disconnect and consume the resulting STA_DISCONNECTED. Manager task only.
+ *
+ * The driver reports the disconnect asynchronously. Left pending, that event
+ * would be taken for the failure of the next connection attempt.
+ *
+ * Call only when the driver has a link or an attempt in progress; otherwise no
+ * event comes and this waits for the full limit. Notifications that belong to
+ * the abandoned attempt are dropped, all others (stop, control, setup mode)
+ * are posted again for the main loop.
+ *
+ * @return true if a stop arrived while waiting.
+ */
+static bool disconnect_and_consume(void)
+{
+    const TickType_t limit = pdMS_TO_TICKS(WIFI_MGR_DISC_EVENT_WAIT_MS);
+    const TickType_t t0 = xTaskGetTickCount();
+    uint32_t seen = 0;
+
+    esp_wifi_disconnect();
+
+    while (!(seen & (NOTIFY_DISCONNECTED | NOTIFY_STOP))) {
+        const TickType_t elapsed = xTaskGetTickCount() - t0;
+        if (elapsed >= limit) break;
+        uint32_t bits = 0;
+        xTaskNotifyWait(0, UINT32_MAX, &bits, limit - elapsed);
+        seen |= bits;
+    }
+
+    const uint32_t keep = seen & ~(NOTIFY_DISCONNECTED | NOTIFY_CONNECTED |
+                                   NOTIFY_CONNECT_TIMEOUT);
+    if (keep) {
+        xTaskNotify(xTaskGetCurrentTaskHandle(), keep, eSetBits);
+    }
+    return (seen & NOTIFY_STOP) != 0;
+}
+
 /**
  * @brief Handle a failed connection attempt (timeout or disconnect during connect).
  *
@@ -266,8 +307,27 @@ static void on_connect_success(void)
 static void on_connect_failure(uint16_t reason)
 {
     xTimerStop(CTX->connect_timer, 0);
-    esp_wifi_disconnect(); /* ensure driver is in clean state */
     CTX->tw_last_reason = reason; /* 0 = connect_timeout_ms expired */
+
+    const char *ssid  = CTX->connect_list[CTX->connect_list_index].ssid;
+    const char *phase = CTX->attempt_joined
+                      ? "joined the AP but got no IP address (DHCP)"
+                      : "before joining the AP (not found, authentication, "
+                        "association or handshake)";
+    if (reason == 0) {
+        ESP_LOGW(TAG, "Attempt %u/%u to '%s' failed: no result in %"PRIu32" ms, %s",
+                 CTX->connect_retry + 1, CTX->config.max_connect_attempts,
+                 ssid, CTX->config.connect_timeout_ms, phase);
+        /* The attempt is still alive in the driver: end it completely, or its
+         * late STA_DISCONNECTED fails the next attempt, and so on through the
+         * whole list. */
+        disconnect_and_consume();
+    } else {
+        /* The driver has already ended the attempt; nothing to disconnect. */
+        ESP_LOGW(TAG, "Attempt %u/%u to '%s' failed: disconnect reason %u, %s",
+                 CTX->connect_retry + 1, CTX->config.max_connect_attempts,
+                 ssid, reason, phase);
+    }
 
     CTX->connect_retry++;
     if (CTX->connect_retry < CTX->config.max_connect_attempts) {
@@ -909,9 +969,6 @@ static void enter_error_state(esp_err_t code, wifi_mgr_state_t from_state)
 
 /* ── Controlled disconnect ───────────────────────────────────────────────── */
 
-/* How long to wait for the driver to report the disconnect we asked for. */
-#define WIFI_MGR_PAUSE_EVENT_WAIT_MS 800
-
 static void pause_clear_requests(void)
 {
     xSemaphoreTake(CTX->state_mutex, portMAX_DELAY);
@@ -953,23 +1010,13 @@ static bool enter_pause(void)
     xTimerStop(CTX->connect_timer, 0);
     xEventGroupClearBits(CTX->event_group, BIT_CONNECTED);
     esp_wifi_scan_stop();
-    esp_wifi_disconnect();
 
-    bool stop = false;
     if (link_or_attempt) {
-        const TickType_t limit = pdMS_TO_TICKS(WIFI_MGR_PAUSE_EVENT_WAIT_MS);
-        const TickType_t t0 = xTaskGetTickCount();
-        for (;;) {
-            const TickType_t elapsed = xTaskGetTickCount() - t0;
-            if (elapsed >= limit) break; /* e.g. the event was already consumed */
-            uint32_t bits = 0;
-            xTaskNotifyWait(0, UINT32_MAX, &bits, limit - elapsed);
-            if (bits & NOTIFY_STOP) { stop = true; break; }
-            if (bits & NOTIFY_DISCONNECTED) break;
+        if (disconnect_and_consume()) {
+            return true;
         }
-    }
-    if (stop) {
-        return true;
+    } else {
+        esp_wifi_disconnect();
     }
 
     /* Let a SCAN_DONE from the aborted scan arrive, then drop stale bits. */
@@ -1207,11 +1254,13 @@ static void manager_task(void *arg)
                         on_connect_success();
                         break;
                     }
-                    if (notif & NOTIFY_CONNECT_TIMEOUT) { on_connect_failure(0); break; }
+                    /* DISCONNECTED first: if both arrived, the driver is
+                     * already idle and owes no further event. */
                     if (notif & NOTIFY_DISCONNECTED) {
                         on_connect_failure(CTX->disconnect_reason);
                         break;
                     }
+                    if (notif & NOTIFY_CONNECT_TIMEOUT) { on_connect_failure(0); break; }
                     /* Checked last: an outcome that arrived together with the
                      * request is processed (and reported) first. */
                     if (CTX->drop_pending) break;
@@ -1338,24 +1387,21 @@ static void manager_task(void *arg)
                     }
                     if (notif & NOTIFY_STOP)           goto cleanup;
                     if (notif & NOTIFY_CONNECTED)       { on_connect_success(); continue; }
-                    if (notif & NOTIFY_CONNECT_TIMEOUT) {
-                        on_connect_failure(0);
-                        if (CTX->connect_list_count == 0) {
-                            /* All retries exhausted */
-                            CTX->last_connected_ssid[0] = '\0';
-                            memset(CTX->last_connected_bssid, 0, 6);
-                            wifi_mgr_state_set(WIFI_MGR_STATE_SCANNING);
-                            wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
-                        }
-                        continue;
-                    }
-                    if (notif & NOTIFY_DISCONNECTED) {
-                        /* Connection attempt disconnected — give up, go to SCANNING */
+                    if (notif & (NOTIFY_DISCONNECTED | NOTIFY_CONNECT_TIMEOUT)) {
+                        /* One attempt only: the last AP may be up but no
+                         * longer usable, and other stored networks must get
+                         * their turn. */
+                        on_connect_failure((notif & NOTIFY_DISCONNECTED)
+                                           ? CTX->disconnect_reason : 0);
                         CTX->last_connected_ssid[0] = '\0';
                         memset(CTX->last_connected_bssid, 0, 6);
                         CTX->connect_list_count = 0;
-                        wifi_mgr_state_set(WIFI_MGR_STATE_SCANNING);
-                        wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
+                        CTX->connect_list_index = 0;
+                        CTX->connect_retry      = 0;
+                        if (wifi_mgr_state_get() == WIFI_MGR_STATE_RESCAN_ONCE) {
+                            wifi_mgr_state_set(WIFI_MGR_STATE_SCANNING);
+                            wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
+                        }
                         continue;
                     }
                 }

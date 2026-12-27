@@ -6,6 +6,24 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.5.1] — Failed attempts no longer cancel each other
+
+### Fixed
+- **A timed-out connection attempt no longer uses up all the others.** When an
+  AP accepted the board but gave no IP address, the late disconnect event of
+  that attempt was taken for the failure of the next one, and so on through the
+  whole list. Other stored networks were never really tried, and the board could
+  stay offline indefinitely. Each attempt now gets its full time.
+- Fast reconnect makes one attempt at the last AP, then returns to normal
+  selection, also when that attempt times out.
+
+### Changed
+- Every failed attempt is logged as a warning with the network, the attempt
+  number, the disconnect reason or timeout, and whether it failed before or
+  after joining the AP. Until now these were debug messages without a reason.
+
+---
+
 ## [0.5.0] — Controlled disconnect and reconnect
 
 ### Added

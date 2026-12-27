@@ -6,6 +6,19 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.5.0] — Controlled disconnect and reconnect
+
+### Added
+- `wifi_mgr_disconnect()` / `wifi_mgr_reconnect()`: go offline and stay there
+  with the driver and netif up, then recover as after a normal drop. A forced
+  `WIFI_MGR_EVENT_DISCONNECTED` carries reason 8; applications must not branch
+  on the reason.
+- `wifi_mgr_get_rssi()`.
+- State `WIFI_MGR_STATE_PAUSED` (7). Code that switches over every
+  `wifi_mgr_state_t` value needs the new case.
+
+---
+
 ## [0.4.2] — Provisioning failure reporting, quiet reboot
 
 ### Fixed

@@ -82,6 +82,8 @@ typedef enum {
     WIFI_MGR_STATE_PROVISIONING = 4, /**< BLE provisioning session active */
     WIFI_MGR_STATE_ERROR        = 5, /**< Internal error; auto-recovers to SCANNING */
     WIFI_MGR_STATE_RESCAN_ONCE  = 6, /**< Fast-reconnect: one scan for last AP */
+    WIFI_MGR_STATE_PAUSED       = 7, /**< wifi_mgr_disconnect(): offline until
+                                          wifi_mgr_reconnect() */
 } wifi_mgr_state_t;
 
 /* ── Event ID enum ───────────────────────────────────────────────────────── */
@@ -167,6 +169,10 @@ typedef struct {
  *   WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT (15) — Likely wrong password
  *   WIFI_REASON_NO_AP_FOUND           (201) — SSID not visible on reconnect
  *   WIFI_REASON_ASSOC_LEAVE             (8) — Admin disconnect / roaming
+ *
+ * A disconnect forced by wifi_mgr_disconnect() carries reason 8. Do not
+ * branch on the reason to tell a forced disconnect from a real one: react to
+ * the event the same way in both cases.
  *
  * A single AUTH_EXPIRE or 4WAY_HANDSHAKE_TIMEOUT is not definitive. Let the
  * normal retry cycle run before prompting re-provisioning.
@@ -374,6 +380,61 @@ const char *wifi_mgr_state_str(wifi_mgr_state_t state);
  * @param[out] info  Destination struct; must not be NULL.
  */
 esp_err_t wifi_mgr_get_connection_info(wifi_mgr_connected_info_t *info);
+
+/**
+ * @brief Signal strength of the current AP.
+ *
+ * Thread-safe. Returns ESP_ERR_INVALID_STATE when not connected, including
+ * from the moment wifi_mgr_disconnect() is called.
+ *
+ * @param[out] rssi_out  RSSI in dBm; must not be NULL.
+ * @return ESP_OK, ESP_ERR_INVALID_ARG or ESP_ERR_INVALID_STATE.
+ */
+esp_err_t wifi_mgr_get_rssi(int8_t *rssi_out);
+
+/* ── Controlled disconnect / reconnect ───────────────────────────────────── */
+
+/**
+ * @brief Disconnect from the AP and stay offline until wifi_mgr_reconnect().
+ *
+ * The Wi-Fi driver and the station netif stay up, stored networks are kept and
+ * sockets may stay open. While paused the manager does not scan, connect,
+ * run the known-AP time window or start provisioning.
+ *
+ * Request only: never blocks on the network and is safe from any task,
+ * including event handlers (not from an ISR). The manager task carries it out,
+ * normally within 1 s; completion is reported by events and by the state
+ * becoming WIFI_MGR_STATE_PAUSED. wifi_mgr_is_connected() may still return
+ * true until then.
+ *
+ * Events: if connected, WIFI_MGR_EVENT_DISCONNECTED with reason 8 (see
+ * wifi_mgr_disconnected_info_t — apps must not branch on the reason). If still
+ * scanning or connecting, the attempt is abandoned and no DISCONNECTED event
+ * is posted (there was no link; a CONNECTING event already posted gets no
+ * matching outcome). ESP-IDF's own netif events follow as for any disconnect.
+ *
+ * The pause ends without wifi_mgr_reconnect() if setup mode is entered
+ * (wifi_mgr_start_ble_provisioning()), and is forgotten on wifi_mgr_stop() or
+ * a reboot.
+ *
+ * @return ESP_OK (also when already paused), or ESP_ERR_INVALID_STATE before
+ *         wifi_mgr_start(), after wifi_mgr_stop(), or while provisioning.
+ */
+esp_err_t wifi_mgr_disconnect(void);
+
+/**
+ * @brief End a pause started by wifi_mgr_disconnect().
+ *
+ * Request only, like wifi_mgr_disconnect(). Tries the last connected AP first;
+ * if it is not there, normal selection among stored networks. Events are those
+ * of a normal recovery (CONNECTING, CONNECTED, and IP_EVENT_STA_GOT_IP from
+ * ESP-IDF). Called right after wifi_mgr_disconnect(), the disconnect still
+ * happens in full before reconnecting.
+ *
+ * @return ESP_OK (also when not paused), or ESP_ERR_INVALID_STATE before
+ *         wifi_mgr_start() or after wifi_mgr_stop().
+ */
+esp_err_t wifi_mgr_reconnect(void);
 
 /* ── Blocking wait API ───────────────────────────────────────────────────── */
 

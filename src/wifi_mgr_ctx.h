@@ -52,6 +52,9 @@ extern "C" {
                                              * PROVISIONING so the cap is a
                                              * true cap. */
 
+#define NOTIFY_CONTROL          (1u << 10)  /* wifi_mgr_disconnect()/reconnect()
+                                             * changed pause_requested */
+
 /* ── EventGroup bits ─────────────────────────────────────────────────────── */
 
 #define BIT_CONNECTED      (1u << 0)
@@ -251,6 +254,12 @@ typedef struct {
     bool     initialized;
     bool     started;
     bool     stop_requested;
+    /* wifi_mgr_disconnect()/reconnect() requests. Written under state_mutex
+     * by the caller's task, consumed by the manager task. */
+    volatile bool pause_requested; /**< Level: stay offline */
+    volatile bool drop_pending;    /**< Edge: a disconnect still has to be carried
+                                    *  out, even if reconnect() followed at once */
+
     volatile bool rebooting;    /**< wifi_mgr_reboot_into_setup() is restarting
                                  *  the chip: the manager task parks instead of
                                  *  reacting to Wi-Fi shutting down. */

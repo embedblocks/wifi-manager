@@ -43,6 +43,7 @@ const char *wifi_mgr_state_str(wifi_mgr_state_t state)
     case WIFI_MGR_STATE_PROVISIONING: return "PROVISIONING";
     case WIFI_MGR_STATE_ERROR:        return "ERROR";
     case WIFI_MGR_STATE_RESCAN_ONCE:  return "RESCAN_ONCE";
+    case WIFI_MGR_STATE_PAUSED:       return "PAUSED";
     default:                          return "UNKNOWN";
     }
 }

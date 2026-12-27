@@ -527,6 +527,8 @@ static uint32_t setup_max_ms(void)
          ? CONFIG_WIFI_SETUP_MAX_MS : CONFIG_WIFI_SETUP_DEADLINE_MS;
 }
 
+static void pause_clear_requests(void);
+
 /**
  * @brief Enter setup mode: state PROVISIONING, arm the deadline when
  *        credentials are stored, start BLE provisioning.
@@ -539,6 +541,9 @@ static uint32_t setup_max_ms(void)
 static esp_err_t begin_setup_mode(void)
 {
     wifi_mgr_state_set(WIFI_MGR_STATE_PROVISIONING);
+    /* Setup mode ends a pause. State is set first, so a concurrent
+     * wifi_mgr_disconnect() is rejected from here on. */
+    pause_clear_requests();
 
     CTX->setup_bounded = (ap_records_get_count() > 0);
     CTX->setup_started = xTaskGetTickCount();
@@ -902,6 +907,140 @@ static void enter_error_state(esp_err_t code, wifi_mgr_state_t from_state)
              CTX->consecutive_errors);
 }
 
+/* ── Controlled disconnect ───────────────────────────────────────────────── */
+
+/* How long to wait for the driver to report the disconnect we asked for. */
+#define WIFI_MGR_PAUSE_EVENT_WAIT_MS 800
+
+static void pause_clear_requests(void)
+{
+    xSemaphoreTake(CTX->state_mutex, portMAX_DELAY);
+    CTX->pause_requested = false;
+    CTX->drop_pending    = false;
+    xSemaphoreGive(CTX->state_mutex);
+}
+
+/**
+ * @brief Carry out wifi_mgr_disconnect(). Manager task only.
+ *
+ * Waits for the driver's STA_DISCONNECTED and swallows it here, so that a
+ * late one cannot abort the connection attempt made after reconnect().
+ *
+ * @return true if a stop arrived while waiting.
+ */
+static bool enter_pause(void)
+{
+    /* Clear before reading the flags: a later request sets the bit again. */
+    ulTaskNotifyValueClear(NULL, NOTIFY_CONTROL);
+
+    xSemaphoreTake(CTX->state_mutex, portMAX_DELAY);
+    CTX->drop_pending = false;
+    const wifi_mgr_state_t from = CTX->state;
+    xSemaphoreGive(CTX->state_mutex);
+
+    if (from == WIFI_MGR_STATE_PROVISIONING) {
+        pause_clear_requests(); /* setup mode owns the radio */
+        return false;
+    }
+
+    const bool was_connected = (from == WIFI_MGR_STATE_CONNECTED);
+    /* States in which the driver can owe us a STA_DISCONNECTED. */
+    const bool link_or_attempt = was_connected ||
+        ((from == WIFI_MGR_STATE_TW_ACTIVE ||
+          from == WIFI_MGR_STATE_RESCAN_ONCE) && CTX->connect_list_count > 0);
+
+    xTimerStop(CTX->tw_timer, 0);
+    xTimerStop(CTX->connect_timer, 0);
+    xEventGroupClearBits(CTX->event_group, BIT_CONNECTED);
+    esp_wifi_scan_stop();
+    esp_wifi_disconnect();
+
+    bool stop = false;
+    if (link_or_attempt) {
+        const TickType_t limit = pdMS_TO_TICKS(WIFI_MGR_PAUSE_EVENT_WAIT_MS);
+        const TickType_t t0 = xTaskGetTickCount();
+        for (;;) {
+            const TickType_t elapsed = xTaskGetTickCount() - t0;
+            if (elapsed >= limit) break; /* e.g. the event was already consumed */
+            uint32_t bits = 0;
+            xTaskNotifyWait(0, UINT32_MAX, &bits, limit - elapsed);
+            if (bits & NOTIFY_STOP) { stop = true; break; }
+            if (bits & NOTIFY_DISCONNECTED) break;
+        }
+    }
+    if (stop) {
+        return true;
+    }
+
+    /* Let a SCAN_DONE from the aborted scan arrive, then drop stale bits. */
+    vTaskDelay(pdMS_TO_TICKS(100));
+    ulTaskNotifyValueClear(NULL, NOTIFY_SCAN_DONE | NOTIFY_CONNECTED |
+                                 NOTIFY_DISCONNECTED | NOTIFY_CONNECT_TIMEOUT |
+                                 NOTIFY_TW_EXPIRED);
+    esp_wifi_clear_ap_list(); /* a scan that finished unread still holds memory */
+
+    /* Remember where to reconnect to. RESCAN_ONCE already has it. */
+    if (was_connected) {
+        strncpy(CTX->last_connected_ssid, CTX->conn_info.ssid,
+                sizeof(CTX->last_connected_ssid) - 1);
+        CTX->last_connected_ssid[sizeof(CTX->last_connected_ssid) - 1] = '\0';
+        memcpy(CTX->last_connected_bssid, CTX->conn_info.bssid, 6);
+    } else if (from != WIFI_MGR_STATE_RESCAN_ONCE &&
+               from != WIFI_MGR_STATE_PAUSED) {
+        CTX->last_connected_ssid[0] = '\0';
+        memset(CTX->last_connected_bssid, 0, 6);
+    }
+    CTX->connect_list_count = 0;
+    CTX->connect_list_index = 0;
+    CTX->connect_retry      = 0;
+
+    /* Setup mode may have been started from another task while we waited. */
+    xSemaphoreTake(CTX->state_mutex, portMAX_DELAY);
+    const bool paused = (CTX->state != WIFI_MGR_STATE_PROVISIONING);
+    if (paused) {
+        CTX->state = WIFI_MGR_STATE_PAUSED;
+    }
+    xSemaphoreGive(CTX->state_mutex);
+
+    if (was_connected) {
+        wifi_mgr_disconnected_info_t disc_info;
+        memset(&disc_info, 0, sizeof(disc_info));
+        strncpy(disc_info.ssid, CTX->conn_info.ssid, sizeof(disc_info.ssid) - 1);
+        memcpy(disc_info.bssid, CTX->conn_info.bssid, 6);
+        disc_info.reason = WIFI_REASON_ASSOC_LEAVE;
+        wifi_mgr_events_post(WIFI_MGR_EVENT_DISCONNECTED,
+                             &disc_info, sizeof(disc_info));
+    }
+    if (paused) {
+        ESP_LOGI(TAG, "Disconnected on request — paused until wifi_mgr_reconnect()");
+    }
+    return false;
+}
+
+/* Leave PAUSED: fast reconnect to the last AP if there is one. Checked and
+ * set under the mutex: setup mode may be starting from another task right now,
+ * and its PROVISIONING state must not be overwritten. */
+static void leave_pause(void)
+{
+    const bool fast = (CTX->last_connected_ssid[0] != '\0');
+
+    xSemaphoreTake(CTX->state_mutex, portMAX_DELAY);
+    const bool leaving = (CTX->state == WIFI_MGR_STATE_PAUSED);
+    if (leaving) {
+        CTX->state = fast ? WIFI_MGR_STATE_RESCAN_ONCE : WIFI_MGR_STATE_SCANNING;
+        CTX->scan_truncation_warned = false;
+    }
+    xSemaphoreGive(CTX->state_mutex);
+
+    if (!leaving) {
+        return;
+    }
+    if (!fast) {
+        wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
+    }
+    ESP_LOGI(TAG, "Reconnecting on request");
+}
+
 static void manager_task(void *arg)
 {
     (void)arg;
@@ -939,8 +1078,28 @@ static void manager_task(void *arg)
             continue;
         }
 
+        /* wifi_mgr_disconnect() is handled here, from any state. Every wait
+         * below returns to this point on NOTIFY_CONTROL. */
+        if (CTX->drop_pending) {
+            if (enter_pause()) goto cleanup;
+            continue;
+        }
+
         uint32_t notif = 0;
         wifi_mgr_state_t state = wifi_mgr_state_get();
+
+        /* ── PAUSED ─────────────────────────────────────────────────────── */
+        if (state == WIFI_MGR_STATE_PAUSED) {
+            if (!CTX->pause_requested) {
+                leave_pause();
+                continue;
+            }
+            /* Woken by reconnect(), disconnect(), stop, or setup mode being
+             * started; everything else is stale and ignored. */
+            xTaskNotifyWait(0, UINT32_MAX, &notif, portMAX_DELAY);
+            if (notif & NOTIFY_STOP) goto cleanup;
+            continue;
+        }
 
         /* ── SCANNING ───────────────────────────────────────────────────── */
         if (state == WIFI_MGR_STATE_SCANNING) {
@@ -950,6 +1109,7 @@ static void manager_task(void *arg)
                 uint32_t backoff = error_backoff_ms(CTX->consecutive_errors);
                 xTaskNotifyWait(0, UINT32_MAX, &notif, pdMS_TO_TICKS(backoff));
                 if (notif & NOTIFY_STOP) goto cleanup;
+                if (CTX->drop_pending) continue;
                 wifi_mgr_state_set(WIFI_MGR_STATE_SCANNING);
                 wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
                 continue;
@@ -968,10 +1128,12 @@ static void manager_task(void *arg)
                     notif = 0;
                     xTaskNotifyWait(0, UINT32_MAX, &notif, wd_ticks - elapsed);
                     if (notif & (NOTIFY_STOP | NOTIFY_SCAN_DONE)) break;
+                    if (CTX->drop_pending) break;
                     if (wifi_mgr_state_get() != WIFI_MGR_STATE_SCANNING) break;
                 }
             }
             if (notif & NOTIFY_STOP) goto cleanup;
+            if (CTX->drop_pending) continue; /* discard the scan */
             if (!(notif & NOTIFY_SCAN_DONE) &&
                 wifi_mgr_state_get() != WIFI_MGR_STATE_SCANNING) {
                 continue; /* state changed under us; scan finishes on its own */
@@ -1050,6 +1212,9 @@ static void manager_task(void *arg)
                         on_connect_failure(CTX->disconnect_reason);
                         break;
                     }
+                    /* Checked last: an outcome that arrived together with the
+                     * request is processed (and reported) first. */
+                    if (CTX->drop_pending) break;
                     /* Nothing actionable (soft expiry, stale bits) — keep waiting. */
                 }
                 continue;
@@ -1084,9 +1249,10 @@ static void manager_task(void *arg)
                         provisioning = true;
                         break;
                     }
+                    if (CTX->drop_pending) break;
                     if (notif & NOTIFY_SCAN_DONE) { scan_done = true; break; }
                 }
-                if (provisioning) continue;
+                if (provisioning || CTX->drop_pending) continue;
 
                 if (scan_done) {
                     wifi_mgr_scan_handle_results();
@@ -1132,8 +1298,25 @@ static void manager_task(void *arg)
                 continue;
             }
 
-            xTaskNotifyWait(0, UINT32_MAX, &notif, pdMS_TO_TICKS(scan_watchdog_ms));
+            /* Wait for SCAN_DONE. Loop: a stale notification (e.g. from a
+             * reconnect() already acted on) must not read as a scan timeout.
+             * DISCONNECTED still ends the wait, as before 0.5.0. */
+            {
+                const TickType_t wd_ticks = pdMS_TO_TICKS(scan_watchdog_ms);
+                const TickType_t t0 = xTaskGetTickCount();
+                for (;;) {
+                    TickType_t elapsed = xTaskGetTickCount() - t0;
+                    if (elapsed >= wd_ticks) { notif = 0; break; }
+                    notif = 0;
+                    xTaskNotifyWait(0, UINT32_MAX, &notif, wd_ticks - elapsed);
+                    if (notif & (NOTIFY_STOP | NOTIFY_SCAN_DONE |
+                                 NOTIFY_DISCONNECTED)) break;
+                    if (CTX->drop_pending ||
+                        wifi_mgr_state_get() != WIFI_MGR_STATE_RESCAN_ONCE) break;
+                }
+            }
             if (notif & NOTIFY_STOP) goto cleanup;
+            if (CTX->drop_pending) continue;
 
             if (notif & NOTIFY_SCAN_DONE) {
                 on_rescan_once_result();
@@ -1142,7 +1325,17 @@ static void manager_task(void *arg)
                 if (CTX->connect_list_count > 0 &&
                     wifi_mgr_state_get() == WIFI_MGR_STATE_RESCAN_ONCE) {
 
-                    xTaskNotifyWait(0, UINT32_MAX, &notif, portMAX_DELAY);
+                    /* Loop until this attempt has an outcome: leaving early
+                     * would rescan on top of a connection in progress. */
+                    for (;;) {
+                        notif = 0;
+                        xTaskNotifyWait(0, UINT32_MAX, &notif, portMAX_DELAY);
+                        if (notif & (NOTIFY_STOP | NOTIFY_CONNECTED |
+                                     NOTIFY_CONNECT_TIMEOUT |
+                                     NOTIFY_DISCONNECTED)) break;
+                        if (CTX->drop_pending ||
+                            wifi_mgr_state_get() != WIFI_MGR_STATE_RESCAN_ONCE) break;
+                    }
                     if (notif & NOTIFY_STOP)           goto cleanup;
                     if (notif & NOTIFY_CONNECTED)       { on_connect_success(); continue; }
                     if (notif & NOTIFY_CONNECT_TIMEOUT) {
@@ -1206,6 +1399,7 @@ static void manager_task(void *arg)
             uint32_t backoff = error_backoff_ms(CTX->consecutive_errors);
             xTaskNotifyWait(0, UINT32_MAX, &notif, pdMS_TO_TICKS(backoff));
             if (notif & NOTIFY_STOP) goto cleanup;
+            if (CTX->drop_pending) continue;
             wifi_mgr_state_set(WIFI_MGR_STATE_SCANNING);
             wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
             continue;
@@ -1380,6 +1574,8 @@ esp_err_t wifi_mgr_start(void)
         ESP_LOGE(TAG, "wifi_mgr_start: already started");
         return ESP_ERR_INVALID_STATE;
     }
+
+    pause_clear_requests(); /* a pause does not survive stop/start */
 
     /* Ensure wait-cancel bit is clear on a fresh start */
     xEventGroupClearBits(CTX->event_group, BIT_CONNECTED | BIT_WAIT_CANCELLED);
@@ -1569,6 +1765,7 @@ esp_err_t wifi_mgr_stop(void)
     /* Steps 10-13: reset state */
     CTX->started       = false;
     CTX->stop_requested = false;
+    pause_clear_requests();
     CTX->task_handle   = NULL;
     wifi_mgr_state_set(WIFI_MGR_STATE_IDLE);
     xEventGroupClearBits(CTX->event_group, BIT_CONNECTED | BIT_WAIT_CANCELLED);
@@ -1643,6 +1840,59 @@ esp_err_t wifi_mgr_get_connection_info(wifi_mgr_connected_info_t *info)
     return ESP_OK;
 }
 
+esp_err_t wifi_mgr_get_rssi(int8_t *rssi_out)
+{
+    if (!rssi_out) return ESP_ERR_INVALID_ARG;
+    if (!CTX->started || CTX->pause_requested || CTX->drop_pending ||
+        wifi_mgr_state_get() != WIFI_MGR_STATE_CONNECTED) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        return ESP_ERR_INVALID_STATE; /* link just dropped */
+    }
+    *rssi_out = ap.rssi;
+    return ESP_OK;
+}
+
+/* ── Public API — Controlled disconnect / reconnect ──────────────────────── */
+
+esp_err_t wifi_mgr_disconnect(void)
+{
+    if (!CTX->started || CTX->stop_requested) return ESP_ERR_INVALID_STATE;
+
+    esp_err_t ret = ESP_OK;
+    bool notify = false;
+    xSemaphoreTake(CTX->state_mutex, portMAX_DELAY);
+    if (CTX->state == WIFI_MGR_STATE_PROVISIONING) {
+        ret = ESP_ERR_INVALID_STATE;
+    } else if (!CTX->pause_requested) {
+        CTX->pause_requested = true;
+        CTX->drop_pending    = true;
+        notify = true;
+    }
+    xSemaphoreGive(CTX->state_mutex);
+
+    if (notify) xTaskNotify(CTX->task_handle, NOTIFY_CONTROL, eSetBits);
+    return ret;
+}
+
+esp_err_t wifi_mgr_reconnect(void)
+{
+    if (!CTX->started || CTX->stop_requested) return ESP_ERR_INVALID_STATE;
+
+    bool notify = false;
+    xSemaphoreTake(CTX->state_mutex, portMAX_DELAY);
+    if (CTX->pause_requested) {
+        CTX->pause_requested = false;
+        notify = true;
+    }
+    xSemaphoreGive(CTX->state_mutex);
+
+    if (notify) xTaskNotify(CTX->task_handle, NOTIFY_CONTROL, eSetBits);
+    return ESP_OK;
+}
+
 /* ── Public API — Blocking wait ──────────────────────────────────────────── */
 
 esp_err_t wifi_mgr_wait_for_connection(uint32_t timeout_ms)
@@ -1704,7 +1954,16 @@ esp_err_t wifi_mgr_start_ble_provisioning(void)
         esp_wifi_disconnect();
     }
 
-    return begin_setup_mode();
+    const bool was_pausing = CTX->pause_requested;
+    esp_err_t ret = begin_setup_mode();
+    /* The manager may be blocked in the PAUSED wait, or about to be. Not from
+     * CONNECTED: there its own STA_DISCONNECTED wakes it, and must be the
+     * thing that does, so the application gets the DISCONNECTED event. */
+    if (ret == ESP_OK && s != WIFI_MGR_STATE_CONNECTED &&
+        (s == WIFI_MGR_STATE_PAUSED || was_pausing)) {
+        wake_manager_task();
+    }
+    return ret;
 }
 
 esp_err_t wifi_mgr_forget_all_and_reboot_into_setup(void)

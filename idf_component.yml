@@ -1,4 +1,4 @@
-version: "0.4.2"
+version: "0.5.0"
 description: >
   WiFi lifecycle manager for ESP-IDF. Handles scanning, credential-based
   reconnection, and BLE provisioning as a single owned component — including

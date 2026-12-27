@@ -100,6 +100,9 @@ void wifi_mgr_reboot_into_setup(void)
 {
     ESP_LOGW(TAG, "Rebooting into Wi-Fi setup mode");
     s_setup_flag = WIFI_MGR_SETUP_FLAG_MAGIC;
+    /* esp_restart() stops Wi-Fi while the manager task may still be running.
+     * Without this it logs and posts errors for the shutdown itself. */
+    CTX->rebooting = true;
     esp_restart();
 }
 
@@ -873,6 +876,10 @@ static void on_rescan_once_result(void)
  */
 static void enter_error_state(esp_err_t code, wifi_mgr_state_t from_state)
 {
+    if (CTX->rebooting) {
+        return; /* Wi-Fi is being shut down under us; not an error */
+    }
+
     /* Mandatory ERROR entry cleanup — prevents stale connect state surviving */
     CTX->connect_list_count = 0;
     CTX->connect_list_index = 0;
@@ -921,6 +928,15 @@ static void manager_task(void *arg)
     while (true) {
         if (CTX->stop_requested) {
             goto cleanup;
+        }
+
+        /* Restart in progress: do nothing more. Still answer a stop, in case
+         * an application shutdown handler calls wifi_mgr_stop(). */
+        if (CTX->rebooting) {
+            uint32_t bits = 0;
+            xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
+            if (bits & NOTIFY_STOP) goto cleanup;
+            continue;
         }
 
         uint32_t notif = 0;
@@ -1041,6 +1057,7 @@ static void manager_task(void *arg)
             } else {
                 /* No known APs — rescan within TW window */
                 esp_err_t ret = wifi_mgr_scan_start();
+                if (ret != ESP_OK && CTX->rebooting) continue;
                 if (ret != ESP_OK) {
                     ESP_LOGW(TAG, "Scan failed in TW_ACTIVE: %s — waiting inter-scan delay",
                              esp_err_to_name(ret));
@@ -1104,6 +1121,7 @@ static void manager_task(void *arg)
         /* ── RESCAN_ONCE ────────────────────────────────────────────────── */
         if (state == WIFI_MGR_STATE_RESCAN_ONCE) {
             esp_err_t ret = wifi_mgr_scan_start();
+            if (ret != ESP_OK && CTX->rebooting) continue;
             if (ret != ESP_OK) {
                 ESP_LOGW(TAG, "Scan failed in RESCAN_ONCE: %s — returning to SCANNING",
                          esp_err_to_name(ret));

@@ -6,6 +6,22 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.4.2] — Provisioning failure reporting, quiet reboot
+
+### Fixed
+- **Provisioning no longer retries silently.** A connection that kept failing
+  with a reason such as 2 or 4 was retried until the attempt timeout and the
+  phone app was never told. The attempt now fails after
+  `CONFIG_WIFI_PROV_CONNECT_ATTEMPTS` (new, default 5; 0 = old behaviour).
+- After a failed attempt the BLE session stays up for 3 s so the app can read
+  the status.
+- The credential failure log no longer implies the password is necessarily
+  wrong.
+- `wifi_mgr_reboot_into_setup()` no longer logs or posts a spurious
+  `WIFI_MGR_EVENT_ERROR` (`ESP_ERR_WIFI_NOT_STARTED`) while restarting.
+
+---
+
 ## [0.4.1] — ESP-IDF v5.5 support
 
 ### Changed

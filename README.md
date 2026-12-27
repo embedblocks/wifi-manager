@@ -61,14 +61,14 @@ Requires **ESP-IDF v5.5 or later** — tested on v5.5.2 and v6.0.3. Users of
 0.1.x on ESP-IDF v5.5 can move to this version directly.
 
 ```bash
-idf.py add-dependency "embedblocks/wifi-manager^0.4.2"
+idf.py add-dependency "embedblocks/wifi-manager^0.5.0"
 ```
 
 Or in `idf_component.yml`:
 
 ```yaml
 dependencies:
-  embedblocks/wifi-manager: "^0.4.2"
+  embedblocks/wifi-manager: "^0.5.0"
 ```
 
 `espressif/network_provisioning` (the registry replacement for the
@@ -269,6 +269,24 @@ Full event reference in `docs/09_event_system.md`.
 
 ---
 
+## Going offline on purpose
+
+```c
+wifi_mgr_disconnect();   /* drop the link and stay offline */
+/* ... */
+wifi_mgr_reconnect();    /* last AP first, then normal selection */
+```
+
+The driver and netif stay up and stored networks are kept. The application
+gets the same event IDs as for a real drop (`DISCONNECTED`, later `CONNECTED`),
+and nothing in between. A forced `DISCONNECTED` carries reason 8; do not branch
+on the reason. Both calls only post a request, so they are safe from any task
+and from event handlers. `wifi_mgr_disconnect()` is refused during
+provisioning, and the pause is forgotten on stop or reboot.
+`wifi_mgr_get_rssi()` returns the signal strength while connected.
+
+---
+
 ## Partition table
 
 WiFi + BLE (NimBLE) + `network_provisioning` + mbedTLS together exceed the
@@ -286,6 +304,7 @@ owns all WiFi state. Your application interacts with it through:
 - **Events** posted to the default event loop — observe state changes
 - **`wifi_mgr_wait_for_connection(timeout_ms)`** — block until connected
 - **`wifi_mgr_is_connected()`** — non-blocking point-in-time check
+- **`wifi_mgr_disconnect()` / `wifi_mgr_reconnect()`** — pause and resume the link
 - **`wifi_mgr_stop()`** — clean shutdown within a bounded time
 
 No direct `esp_wifi_*` calls are needed or expected from application code.
@@ -330,6 +349,7 @@ operationally relevant:
 | `docs/09_event_system.md` | Event reference and usage patterns |
 | `docs/10_integration.md` | Boot sequences and integration patterns |
 | `docs/11_test_plan_0.3.0.md` | Hardware test plan (0.3.x – 0.4.0) |
+| `docs/13_disconnect_reconnect.md` | Controlled disconnect/reconnect and its test plan (0.5.0) |
 | `docs/12_setup_mode.md` | **Current reference:** setup mode, provisioning policy, driver NVS handling, Bluetooth lifecycle |
 
 ---

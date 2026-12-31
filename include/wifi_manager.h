@@ -486,7 +486,15 @@ void wifi_mgr_reset_wait_cancel(void);
  * session this boot, BLE cannot be restarted: the call behaves like
  * wifi_mgr_reboot_into_setup() and does not return.
  *
- * @return ESP_OK or error.
+ * Blocks until the manager has ended its scan, attempt or link (normally well
+ * under 1 s, up to about 2 s when called from an event handler) and Bluetooth
+ * has started. May be called from any task and from event handlers, not from
+ * an ISR. Avoid timer callbacks: it blocks the timer task for that long. If
+ * connected, WIFI_MGR_EVENT_DISCONNECTED is posted first.
+ *
+ * @return ESP_OK; ESP_ERR_INVALID_STATE if not started, stopping or already in
+ *         setup mode; ESP_ERR_TIMEOUT if the manager did not respond (nothing
+ *         was started); or the error from starting provisioning.
  */
 esp_err_t wifi_mgr_start_ble_provisioning(void);
 

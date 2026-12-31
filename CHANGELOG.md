@@ -6,6 +6,22 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.5.2] — Setup mode is no longer lost
+
+### Fixed
+- **`wifi_mgr_start_ble_provisioning()` no longer races with the manager task.**
+  Called at an unlucky moment, for example just as a connection completed, the
+  manager could overwrite the setup state or start its own connection while
+  Bluetooth setup was running. The manager now ends its Wi-Fi activity and
+  confirms before setup starts.
+
+### Changed
+- `wifi_mgr_start_ble_provisioning()` waits for that confirmation: normally well
+  under 1 s, up to about 2 s when called from an event handler. It can return
+  `ESP_ERR_TIMEOUT` if the manager does not respond.
+
+---
+
 ## [0.5.1] — Failed attempts no longer cancel each other
 
 ### Fixed

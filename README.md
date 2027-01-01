@@ -61,14 +61,14 @@ Requires **ESP-IDF v5.5 or later** — tested on v5.5.2 and v6.0.3. Users of
 0.1.x on ESP-IDF v5.5 can move to this version directly.
 
 ```bash
-idf.py add-dependency "embedblocks/wifi-manager^0.5.2"
+idf.py add-dependency "embedblocks/wifi-manager^0.6.0"
 ```
 
 Or in `idf_component.yml`:
 
 ```yaml
 dependencies:
-  embedblocks/wifi-manager: "^0.5.2"
+  embedblocks/wifi-manager: "^0.6.0"
 ```
 
 `espressif/network_provisioning` (the registry replacement for the
@@ -274,7 +274,7 @@ Full event reference in `docs/09_event_system.md`.
 ```c
 wifi_mgr_disconnect();   /* drop the link and stay offline */
 /* ... */
-wifi_mgr_reconnect();    /* last AP first, then normal selection */
+wifi_mgr_reconnect();    /* strongest network, or the last one if nearly equal */
 ```
 
 The driver and netif stay up and stored networks are kept. The application

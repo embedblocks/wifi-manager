@@ -74,9 +74,24 @@ menu "WiFi Manager"
         default 3
         range 1 10
         help
-            Number of times to attempt connecting to each AP before advancing
-            to the next AP in the connect list. First attempt uses BSSID lock
-            (if BSSID is stored); subsequent attempts use SSID-only.
+            Number of rounds over the stored networks in range before scanning
+            again. Each round makes one attempt per network, strongest signal
+            first. Round 1 uses the strongest router with that name, round 2
+            the saved one, later rounds the name only.
+
+            With 1, the only attempt uses the saved router if it is in range,
+            otherwise the name only.
+
+    config WIFI_LAST_AP_MARGIN_DB
+        int "On reconnect, keep the last network if within this many dB"
+        default 5
+        range 0 20
+        help
+            When reconnecting after a dropped link or wifi_mgr_reconnect(), the
+            last network goes first if its signal is at most this much weaker
+            than the strongest one. The device then normally keeps its IP
+            address. With 0 it goes first only if it is as strong as the
+            strongest. The default is a judgement, not a measurement.
 
     choice WIFI_AUTO_PROVISION
         prompt "Automatic BLE provisioning on tw expiry"

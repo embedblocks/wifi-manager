@@ -21,7 +21,9 @@
 #pragma once
 
 #include "esp_err.h"
+#include "esp_wifi.h"
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,6 +50,22 @@ esp_err_t wifi_mgr_scan_start(void);
  *         false if no state change occurred.
  */
 bool wifi_mgr_scan_handle_results(void);
+
+/**
+ * @brief Fill CTX->connect_list with the stored networks in range, in the
+ *        order to try them.
+ *
+ * Strongest signal first; equal signals by use_count.
+ *
+ * @param visible    Scan records.
+ * @param count      Number of records.
+ * @param last_ssid  When reconnecting: the last network, which goes first if it
+ *                   is within CONFIG_WIFI_LAST_AP_MARGIN_DB of the strongest.
+ *                   Otherwise NULL.
+ * @return Number of networks listed.
+ */
+uint8_t wifi_mgr_scan_build_connect_list(const wifi_ap_record_t *visible,
+                                         uint16_t count, const char *last_ssid);
 
 #ifdef __cplusplus
 }

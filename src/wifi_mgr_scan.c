@@ -43,19 +43,94 @@ static bool ap_matches(const ap_info_t *stored, const wifi_ap_record_t *visible)
     return strcmp(stored->ssid, (const char *)visible->ssid) == 0;
 }
 
-/* ── Insertion sort for connect_list (descending use_count) ──────────────── */
+/* ── Ranking ─────────────────────────────────────────────────────────────── */
 
-static void sort_known_list_by_use_count(ap_info_t *list, uint8_t count)
+uint8_t wifi_mgr_scan_build_connect_list(const wifi_ap_record_t *visible,
+                                         uint16_t count, const char *last_ssid)
 {
-    for (int i = 1; i < count; i++) {
-        ap_info_t key = list[i];
-        int j = i - 1;
-        while (j >= 0 && list[j].use_count < key.use_count) {
-            list[j + 1] = list[j];
-            j--;
+    static const uint8_t zero_bssid[6] = {0};
+
+    /* Snapshot: ap_records_get_all() holds its mutex only for the memcpy, so
+     * concurrent add/remove calls from other tasks cannot affect this copy. */
+    ap_info_t stored[CONFIG_MAX_AP_COUNT];
+    uint8_t   stored_count = 0;
+    ap_records_get_all(stored, &stored_count);
+
+    wifi_mgr_candidate_t *list = CTX->connect_list;
+    uint8_t n = 0;
+
+    for (uint8_t i = 0; i < stored_count; i++) {
+        /* Several routers can share one SSID: mesh nodes, extenders,
+         * dual-band routers, or a neighbour's with the same default name.
+         * Find the strongest one, and the saved one. */
+        int best  = -1;
+        int saved = -1;
+        for (uint16_t j = 0; j < count; j++) {
+            if (!ap_matches(&stored[i], &visible[j])) {
+                continue;
+            }
+            if (best < 0 || visible[j].rssi > visible[best].rssi) {
+                best = (int)j;
+            }
+            if (memcmp(stored[i].bssid, zero_bssid, 6) != 0 &&
+                memcmp(stored[i].bssid, visible[j].bssid, 6) == 0) {
+                saved = (int)j;
+            }
         }
-        list[j + 1] = key;
+        if (best < 0) {
+            continue; /* not in range */
+        }
+
+        wifi_mgr_candidate_t c;
+        c.ap = stored[i];
+        /* Lock to the saved router only when it is in this scan. This copy
+         * only; the stored record keeps its BSSID. */
+        if (saved < 0) {
+            memset(c.ap.bssid, 0, sizeof(c.ap.bssid));
+        }
+        memcpy(c.best_bssid, visible[best].bssid, sizeof(c.best_bssid));
+        /* Rank by the router the first attempt will use, see
+         * wifi_mgr_connect_attempt(). */
+        c.rssi = (CTX->config.max_connect_attempts <= 1 && saved >= 0)
+               ? visible[saved].rssi : visible[best].rssi;
+
+        /* Insert by signal, then by use_count */
+        int k = (int)n - 1;
+        while (k >= 0 && (list[k].rssi < c.rssi ||
+                          (list[k].rssi == c.rssi &&
+                           list[k].ap.use_count < c.ap.use_count))) {
+            list[k + 1] = list[k];
+            k--;
+        }
+        list[k + 1] = c;
+        n++;
     }
+
+    /* Reconnecting: stay with the last network if it is nearly as strong as
+     * the best one, so that the device normally keeps its IP address. */
+    if (last_ssid != NULL && last_ssid[0] != '\0') {
+        for (uint8_t i = 1; i < n; i++) {
+            if (strcmp(list[i].ap.ssid, last_ssid) != 0) {
+                continue;
+            }
+            if ((int)list[0].rssi - (int)list[i].rssi <= CONFIG_WIFI_LAST_AP_MARGIN_DB) {
+                const wifi_mgr_candidate_t last = list[i];
+                memmove(&list[1], &list[0], i * sizeof(list[0]));
+                list[0] = last;
+            }
+            break;
+        }
+    }
+
+    for (uint8_t i = 0; i < n; i++) {
+        ESP_LOGI(TAG, "Candidate %u/%u: %s (%d dBm)",
+                 i + 1, n, list[i].ap.ssid, list[i].rssi);
+    }
+
+    CTX->connect_list_count = n;
+    CTX->connect_list_index = 0;
+    CTX->connect_retry      = 0;
+    return n;
 }
 
 /* ── Public functions ────────────────────────────────────────────────────── */
@@ -123,48 +198,10 @@ bool wifi_mgr_scan_handle_results(void)
         return false;
     }
 
-    /* Step 4: count > 0 — at least one live AP visible.
-     * Snapshot stored credentials into a local stack buffer.
-     * ap_records_get_all() holds the mutex only for the memcpy.
-     * From this point the manager task owns the data; concurrent
-     * add/remove calls from other tasks cannot affect this copy. */
-    ap_info_t stored_snapshot[CONFIG_MAX_AP_COUNT];
-    uint8_t   stored_count = 0;
-    ap_records_get_all(stored_snapshot, &stored_count);
-
-    /* Build known_list: stored APs that match a visible AP */
-    ap_info_t known_list[CONFIG_MAX_AP_COUNT];
-    uint8_t   known_count = 0;
-
-    static const uint8_t zero_bssid[6] = {0};
-    for (uint8_t i = 0; i < stored_count; i++) {
-        for (uint16_t j = 0; j < count; j++) {
-            if (ap_matches(&stored_snapshot[i], &scan_buf[j])) {
-                known_list[known_count] = stored_snapshot[i];
-
-                /* BSSID lock only when that exact BSSID is in this scan.
-                 * In a mesh / multi-AP home the stored radio may be off;
-                 * locking to it would waste the first attempt. The
-                 * zeroing applies to this connect_list copy only — the
-                 * stored record keeps its BSSID. */
-                ap_info_t *k = &known_list[known_count];
-                if (memcmp(k->bssid, zero_bssid, 6) != 0) {
-                    bool bssid_seen = false;
-                    for (uint16_t m = 0; m < count; m++) {
-                        if (memcmp(k->bssid, scan_buf[m].bssid, 6) == 0) {
-                            bssid_seen = true;
-                            break;
-                        }
-                    }
-                    if (!bssid_seen) {
-                        memset(k->bssid, 0, sizeof(k->bssid));
-                    }
-                }
-                known_count++;
-                break; /* don't add the same stored AP twice */
-            }
-        }
-    }
+    /* Step 4: count > 0 — at least one live AP visible. List the stored
+     * networks in range, strongest first. */
+    const uint8_t known_count =
+        wifi_mgr_scan_build_connect_list(scan_buf, count, NULL);
 
     /* Step 5: build and post scan result event.
      * Report the raw fetched count (not capped) for accurate telemetry. */
@@ -173,16 +210,8 @@ bool wifi_mgr_scan_handle_results(void)
         .known_aps_visible = known_count,
     };
 
-    /* Step 6: known APs found → populate connect_list, begin connecting */
+    /* Step 6: known APs found → begin connecting */
     if (known_count > 0) {
-        /* Sort by use_count DESC so the most-used AP is tried first */
-        sort_known_list_by_use_count(known_list, known_count);
-
-        memcpy(CTX->connect_list, known_list, known_count * sizeof(ap_info_t));
-        CTX->connect_list_count = known_count;
-        CTX->connect_list_index = 0;
-        CTX->connect_retry      = 0;
-
         /* Start tw_timer exactly once per TW_ACTIVE entry.
          * Do NOT restart if already TW_ACTIVE — that would extend the hard deadline. */
         if (state == WIFI_MGR_STATE_SCANNING) {

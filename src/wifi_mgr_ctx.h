@@ -52,8 +52,8 @@ extern "C" {
                                              * PROVISIONING so the cap is a
                                              * true cap. */
 
-#define NOTIFY_CONTROL          (1u << 10)  /* wifi_mgr_disconnect()/reconnect()
-                                             * changed pause_requested */
+#define NOTIFY_CONTROL          (1u << 10)  /* a request flag changed: pause_requested
+                                             * / drop_pending or setup_req */
 
 /* ── EventGroup bits ─────────────────────────────────────────────────────── */
 
@@ -126,6 +126,13 @@ _Static_assert(
 #define WIFI_MGR_PROV_POP_BUF_SIZE 64
 
 /* ── Context struct ──────────────────────────────────────────────────────── */
+
+/* wifi_mgr_start_ble_provisioning() handover, guarded by state_mutex */
+typedef enum {
+    WIFI_MGR_SETUP_REQ_NONE = 0,
+    WIFI_MGR_SETUP_REQ_PENDING,   /**< Caller waits; manager still owns the radio */
+    WIFI_MGR_SETUP_REQ_GRANTED,   /**< State is PROVISIONING; caller owns the start */
+} wifi_mgr_setup_req_t;
 
 typedef struct {
     /* Runtime config (resolved from wifi_mgr_config_t + Kconfig defaults) */
@@ -259,6 +266,9 @@ typedef struct {
     volatile bool pause_requested; /**< Level: stay offline */
     volatile bool drop_pending;    /**< Edge: a disconnect still has to be carried
                                     *  out, even if reconnect() followed at once */
+
+    volatile wifi_mgr_setup_req_t setup_req; /**< Written under state_mutex */
+    SemaphoreHandle_t setup_sem;   /**< Wakes the caller waiting on setup_req */
 
     volatile bool attempt_joined; /**< Current attempt reached STA_CONNECTED.
                                    *  Set by the event task; for logging only. */

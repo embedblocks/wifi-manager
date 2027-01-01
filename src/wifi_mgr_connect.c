@@ -62,8 +62,9 @@ void wifi_mgr_connect_attempt(void)
     wifi_config_t wifi_cfg;
     memset(&wifi_cfg, 0, sizeof(wifi_cfg));
 
-    strncpy((char *)wifi_cfg.sta.ssid, ap->ssid,
-            sizeof(wifi_cfg.sta.ssid) - 1);
+    /* sta.ssid holds 32 bytes and needs no terminator at full length */
+    memcpy(wifi_cfg.sta.ssid, ap->ssid,
+           strnlen(ap->ssid, sizeof(wifi_cfg.sta.ssid)));
     strncpy((char *)wifi_cfg.sta.password, ap->password,
             sizeof(wifi_cfg.sta.password) - 1);
 

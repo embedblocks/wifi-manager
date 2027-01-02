@@ -374,8 +374,8 @@ const ap_record_t *ap_records_get_readonly(void)
  *
  * Priority invariant (enforced atomically under mutex):
  *   The new or updated record receives use_count = max_existing + 1,
- *   saturating at UINT32_MAX. This ensures it sorts to position 0 in the
- *   connect_list on the next scan regardless of what was previously stored.
+ *   saturating at UINT32_MAX. It is then preferred over networks with an
+ *   equal signal, and is the last one the LRU policy evicts.
  *
  *   When the store is full, the entry with the lowest use_count is evicted
  *   (LRU policy). The max_existing read happens AFTER the eviction so that
@@ -415,7 +415,7 @@ esp_err_t ap_records_add(const char *ssid, const char *password, const uint8_t *
                 memcpy(ap_records.ap_list[i].bssid, bssid, 6);
             }
 
-            /* Set to max + 1 so this AP sorts to position 0 next scan */
+            /* max + 1, see the function comment */
             ap_records.ap_list[i].use_count = sat_inc(get_max_use_count_locked());
 
             ESP_LOGI(TAG, "Updated existing AP record: %s (use_count=%"PRIu32")",
@@ -552,6 +552,25 @@ esp_err_t ap_records_find_by_bssid(const uint8_t *bssid, ap_info_t *ap_info, int
     }
     xSemaphoreGive(s_mutex);
     return ESP_ERR_NOT_FOUND;
+}
+
+/* Set the BSSID of a stored AP (RAM only). */
+esp_err_t ap_records_set_bssid(const char *ssid, const uint8_t *bssid)
+{
+    if (!is_initialized) return ESP_ERR_INVALID_STATE;
+    if (!ssid || !bssid) return ESP_ERR_INVALID_ARG;
+
+    esp_err_t ret = ESP_ERR_NOT_FOUND;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    for (int i = 0; i < ap_records.available_records; i++) {
+        if (strcmp((char *)ap_records.ap_list[i].ssid, ssid) == 0) {
+            memcpy(ap_records.ap_list[i].bssid, bssid, 6);
+            ret = ESP_OK;
+            break;
+        }
+    }
+    xSemaphoreGive(s_mutex);
+    return ret;
 }
 
 /*

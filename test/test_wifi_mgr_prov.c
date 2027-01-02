@@ -212,7 +212,7 @@ TEST_CASE("reset_provisioning: stop→clear→save→start leaves 0 credentials"
     stop_deinit();
 }
 
-TEST_CASE("credential store full at provisioning: LRU eviction; new AP sorts first", "[prov]")
+TEST_CASE("credential store full at provisioning: LRU eviction; new AP gets max+1", "[prov]")
 {
     TEST_PASS_MESSAGE("ap_records_add() LRU: lowest use_count evicted; new gets max+1");
 }

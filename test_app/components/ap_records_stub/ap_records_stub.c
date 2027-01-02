@@ -238,6 +238,21 @@ esp_err_t ap_records_increment_use_count(const char *ssid)
     return ESP_ERR_NOT_FOUND;
 }
 
+esp_err_t ap_records_set_bssid(const char *ssid, const uint8_t *bssid)
+{
+    if (!ssid || !bssid) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(s_stub_mutex, portMAX_DELAY);
+    for (int i = 0; i < s_store.available_records; i++) {
+        if (strcmp(s_store.ap_list[i].ssid, ssid) == 0) {
+            memcpy(s_store.ap_list[i].bssid, bssid, 6);
+            xSemaphoreGive(s_stub_mutex);
+            return ESP_OK;
+        }
+    }
+    xSemaphoreGive(s_stub_mutex);
+    return ESP_ERR_NOT_FOUND;
+}
+
 esp_err_t ap_records_remove_by_ssid(const char *ssid)
 {
     if (!ssid) return ESP_ERR_INVALID_ARG;

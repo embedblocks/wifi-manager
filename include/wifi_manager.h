@@ -81,7 +81,7 @@ typedef enum {
     WIFI_MGR_STATE_CONNECTED    = 3, /**< IP obtained; link up */
     WIFI_MGR_STATE_PROVISIONING = 4, /**< BLE provisioning session active */
     WIFI_MGR_STATE_ERROR        = 5, /**< Internal error; auto-recovers to SCANNING */
-    WIFI_MGR_STATE_RESCAN_ONCE  = 6, /**< Fast-reconnect: one scan for last AP */
+    WIFI_MGR_STATE_RESCAN_ONCE  = 6, /**< Reconnecting: first scan after a drop */
     WIFI_MGR_STATE_PAUSED       = 7, /**< wifi_mgr_disconnect(): offline until
                                           wifi_mgr_reconnect() */
 } wifi_mgr_state_t;
@@ -93,7 +93,10 @@ typedef enum {
     WIFI_MGR_EVENT_SCANNING             = 1,  /**< Entered/re-entered SCANNING */
     WIFI_MGR_EVENT_LIVE_APS_FOUND       = 2,  /**< Live APs detected; tw timer started
                                                     data → wifi_mgr_scan_result_t */
-    WIFI_MGR_EVENT_CONNECTING           = 3,  /**< Attempting connection (once per AP)
+    WIFI_MGR_EVENT_CONNECTING           = 3,  /**< Attempting connection. Once per AP
+                                                    and scan, not once per attempt: in
+                                                    later rounds the AP being tried can
+                                                    differ from the last event.
                                                     data → wifi_mgr_connect_info_t */
     WIFI_MGR_EVENT_CONNECTED            = 4,  /**< IP obtained; link up
                                                     data → wifi_mgr_connected_info_t */

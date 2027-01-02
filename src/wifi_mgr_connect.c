@@ -15,9 +15,39 @@
 
 static const char *TAG = "wifi_mgr";
 
+/**
+ * @brief Router to lock this attempt to, or NULL to let the driver choose by SSID.
+ *
+ *   Round 1:  the strongest router with this SSID.
+ *   Round 2:  the saved one, if it is in the scan and was not just tried. It
+ *             protects against a neighbour's stronger router with the same name.
+ *   Round 3+: SSID only.
+ *
+ * With a single attempt there is no second round, so it goes to the saved
+ * router straight away, or to SSID only.
+ */
+static const uint8_t *attempt_bssid(const wifi_mgr_candidate_t *c)
+{
+    static const uint8_t zero_bssid[6] = {0};
+    const bool have_saved = memcmp(c->ap.bssid, zero_bssid, 6) != 0;
+
+    if (CTX->config.max_connect_attempts <= 1) {
+        return have_saved ? c->ap.bssid : NULL;
+    }
+    if (CTX->connect_retry == 0) {
+        return c->best_bssid;
+    }
+    if (CTX->connect_retry == 1 && have_saved &&
+        memcmp(c->ap.bssid, c->best_bssid, 6) != 0) {
+        return c->ap.bssid;
+    }
+    return NULL;
+}
+
 void wifi_mgr_connect_attempt(void)
 {
-    const ap_info_t *ap = &CTX->connect_list[CTX->connect_list_index];
+    const wifi_mgr_candidate_t *cand = &CTX->connect_list[CTX->connect_list_index];
+    const ap_info_t *ap = &cand->ap;
 
     CTX->attempt_joined = false;
 
@@ -37,16 +67,10 @@ void wifi_mgr_connect_attempt(void)
     strncpy((char *)wifi_cfg.sta.password, ap->password,
             sizeof(wifi_cfg.sta.password) - 1);
 
-    /* BSSID lock: first attempt uses stored BSSID (if non-zero).
-     * Subsequent retries fall back to SSID-only to tolerate BSSID changes
-     * (roaming controller, MAC randomization, hardware replacement). */
-    static const uint8_t zero_bssid[6] = {0};
-    if (CTX->connect_retry == 0 &&
-        memcmp(ap->bssid, zero_bssid, 6) != 0) {
+    const uint8_t *bssid = attempt_bssid(cand);
+    if (bssid != NULL) {
         wifi_cfg.sta.bssid_set = true;
-        memcpy(wifi_cfg.sta.bssid, ap->bssid, 6);
-    } else {
-        wifi_cfg.sta.bssid_set = false;
+        memcpy(wifi_cfg.sta.bssid, bssid, 6);
     }
 
     esp_err_t ret = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
@@ -62,22 +86,21 @@ void wifi_mgr_connect_attempt(void)
         return;
     }
 
-    /* Post CONNECTING event once per AP (not once per retry) */
+    /* Post CONNECTING event once per AP (not once per round) */
     if (CTX->connect_retry == 0) {
         wifi_mgr_connect_info_t info;
         memset(&info, 0, sizeof(info));
         strncpy(info.ssid, ap->ssid, sizeof(info.ssid) - 1);
-        memcpy(info.bssid, ap->bssid, 6);
+        memcpy(info.bssid, wifi_cfg.sta.bssid, 6); /* zeros if not locked */
         info.ap_index = (uint8_t)(CTX->connect_list_index + 1); /* 1-based */
         wifi_mgr_events_post(WIFI_MGR_EVENT_CONNECTING, &info, sizeof(info));
         ESP_LOGI(TAG, "Connecting to AP #%u: %s (BSSID lock: %s)",
                  info.ap_index, ap->ssid,
                  wifi_cfg.sta.bssid_set ? "yes" : "no");
     } else {
-        ESP_LOGD(TAG, "Retry %u/%u for AP: %s",
-                 CTX->connect_retry + 1,
-                 CTX->config.max_connect_attempts,
-                 ap->ssid);
+        ESP_LOGI(TAG, "Round %u/%u: trying %s (BSSID lock: %s)",
+                 CTX->connect_retry + 1, CTX->config.max_connect_attempts,
+                 ap->ssid, wifi_cfg.sta.bssid_set ? "yes" : "no");
     }
 
     ret = esp_wifi_connect();

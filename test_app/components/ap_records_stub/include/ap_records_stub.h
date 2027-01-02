@@ -74,6 +74,7 @@ int       ap_records_get_count(void);
 esp_err_t ap_records_find_by_ssid(const char *ssid, ap_info_t *ap_info, int *index);
 esp_err_t ap_records_find_by_bssid(const uint8_t *bssid, ap_info_t *ap_info, int *index);
 esp_err_t ap_records_increment_use_count(const char *ssid);
+esp_err_t ap_records_set_bssid(const char *ssid, const uint8_t *bssid);
 esp_err_t ap_records_remove_by_ssid(const char *ssid);
 esp_err_t ap_records_remove_by_index(int index);
 esp_err_t ap_records_clear_all(void);

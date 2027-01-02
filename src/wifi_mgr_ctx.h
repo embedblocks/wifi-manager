@@ -73,10 +73,10 @@ extern "C" {
 /* ── Compile-time safety guards ──────────────────────────────────────────── */
 
 /* Guard 1: scan buffer must fit within half the task stack.
- * Peak usage in wifi_mgr_scan_handle_results():
+ * Peak usage in wifi_mgr_scan_handle_results() and on_rescan_once_result():
  *   scan_buf        = CONFIG_WIFI_SCAN_MAX_RESULTS * 76 bytes
- *   stored_snapshot = CONFIG_MAX_AP_COUNT * sizeof(ap_info_t)
- *   known_list      = CONFIG_MAX_AP_COUNT * sizeof(ap_info_t)
+ *   stored          = CONFIG_MAX_AP_COUNT * sizeof(ap_info_t)
+ *   margin          = CONFIG_MAX_AP_COUNT * sizeof(ap_info_t)
  *   Total peak = SCAN_MAX * 76 + 2 * MAX_AP * sizeof(ap_info_t)
  *
  * This fires whenever your sdkconfig deviates from the documented
@@ -126,6 +126,14 @@ _Static_assert(
 #define WIFI_MGR_PROV_POP_BUF_SIZE 64
 
 /* ── Context struct ──────────────────────────────────────────────────────── */
+
+/* One network to try, built from a scan */
+typedef struct {
+    ap_info_t ap;            /**< Stored record. bssid is the saved router, or
+                              *   zeros if none is saved or it is not in the scan */
+    uint8_t   best_bssid[6]; /**< Strongest router with this SSID in the scan */
+    int8_t    rssi;          /**< Signal of the router the first attempt uses */
+} wifi_mgr_candidate_t;
 
 /* wifi_mgr_start_ble_provisioning() handover, guarded by state_mutex */
 typedef enum {
@@ -202,17 +210,16 @@ typedef struct {
                                                 *  gives still collapse to a single drain). */
 
     /* Connect list — populated by wifi_mgr_scan_handle_results() */
-    ap_info_t connect_list[CONFIG_MAX_AP_COUNT];
+    wifi_mgr_candidate_t connect_list[CONFIG_MAX_AP_COUNT];
     uint8_t   connect_list_count;   /**< Number of valid entries */
     uint8_t   connect_list_index;   /**< Current AP being attempted */
-    uint8_t   connect_retry;        /**< Retry count for current AP */
+    uint8_t   connect_retry;        /**< Round: every AP gets one attempt per round */
 
     /* use_count persistence throttle */
     uint8_t   connect_count_since_save; /**< Connections since last NVS save */
 
     /* RESCAN_ONCE context — cleared when leaving RESCAN_ONCE */
     char    last_connected_ssid[33];
-    uint8_t last_connected_bssid[6]; /**< All-zeros if credential stored without BSSID */
 
     /* Disconnect reason (captured in event handler, used in DISCONNECTED event) */
     uint16_t disconnect_reason;

@@ -6,6 +6,32 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.6.0] — Strongest network first
+
+### Changed
+- **Stored networks are tried by signal strength**, strongest first, instead of
+  most-used first. `use_count` only decides between equal signals, so a newly
+  added network is no longer preferred after a restart.
+- **Attempts go in rounds**: every network in range gets one attempt before any
+  gets a second. A strong network that does not work no longer holds up the
+  others for all its attempts.
+- After a dropped link or `wifi_mgr_reconnect()`, all stored networks in range
+  are considered, not only the last one. The last one still goes first if it is
+  within `CONFIG_WIFI_LAST_AP_MARGIN_DB` (new, default 5 dB) of the strongest. A
+  reconnect can therefore land on a different network, with a different IP
+  address, more often than before.
+- When several routers share one SSID, round 1 uses the strongest, round 2 the
+  saved one, later rounds the SSID only. With
+  `CONFIG_WIFI_MAX_CONNECT_ATTEMPTS` = 1 the saved router is used, as before.
+
+### Added
+- The router used is saved after the first successful connection, also for
+  networks added with `wifi_mgr_add_ap()`, and refreshed when the saved one is
+  no longer in range.
+- Each scan logs the candidate networks with their signal strength.
+
+---
+
 ## [0.5.2] — Setup mode is no longer lost
 
 ### Fixed

@@ -238,11 +238,23 @@ static void on_connect_success(void)
     CTX->conn_info.channel = primary;
 
     /* Increment use_count for the successfully connected AP */
-    const char *ssid = CTX->connect_list[CTX->connect_list_index].ssid;
+    const ap_info_t *ap = &CTX->connect_list[CTX->connect_list_index].ap;
+    const char *ssid = ap->ssid;
     ap_records_increment_use_count(ssid);
 
+    /* Remember the router if none was saved, or the saved one was not in the
+     * scan (replaced, for example). Written to flash at once: it protects the
+     * next connections against a stronger router with the same name. */
+    static const uint8_t zero_bssid[6] = {0};
+    const bool router_saved =
+        memcmp(ap->bssid, zero_bssid, 6) == 0 &&
+        memcmp(CTX->conn_info.bssid, zero_bssid, 6) != 0 &&
+        strcmp(CTX->conn_info.ssid, ssid) == 0 &&
+        ap_records_set_bssid(ssid, CTX->conn_info.bssid) == ESP_OK;
+
     CTX->connect_count_since_save++;
-    if (CTX->connect_count_since_save >= CTX->config.use_count_save_interval) {
+    if (router_saved ||
+        CTX->connect_count_since_save >= CTX->config.use_count_save_interval) {
         esp_err_t ret = ap_records_save();
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "ap_records_save failed: %s", esp_err_to_name(ret));
@@ -301,7 +313,7 @@ static bool disconnect_and_consume(void)
 /**
  * @brief Handle a failed connection attempt (timeout or disconnect during connect).
  *
- * Advances through retry → next AP → rescan logic.
+ * Advances through next AP → next round → rescan.
  * All connect-tracking fields are owned by the manager task; no mutex needed.
  */
 static void on_connect_failure(uint16_t reason)
@@ -309,7 +321,7 @@ static void on_connect_failure(uint16_t reason)
     xTimerStop(CTX->connect_timer, 0);
     CTX->tw_last_reason = reason; /* 0 = connect_timeout_ms expired */
 
-    const char *ssid  = CTX->connect_list[CTX->connect_list_index].ssid;
+    const char *ssid  = CTX->connect_list[CTX->connect_list_index].ap.ssid;
     const char *phase = CTX->attempt_joined
                       ? "joined the AP but got no IP address (DHCP)"
                       : "before joining the AP (not found, authentication, "
@@ -329,24 +341,15 @@ static void on_connect_failure(uint16_t reason)
                  ssid, reason, phase);
     }
 
-    CTX->connect_retry++;
-    if (CTX->connect_retry < CTX->config.max_connect_attempts) {
-        /* Retry same AP (next attempt will use SSID-only since retry >= 1) */
-        ESP_LOGD(TAG, "Retry %u/%u for AP: %s",
-                 CTX->connect_retry + 1,
-                 CTX->config.max_connect_attempts,
-                 CTX->connect_list[CTX->connect_list_index].ssid);
+    /* One attempt per AP per round: a strong AP that does not work must not
+     * hold up the others. */
+    CTX->connect_list_index++;
+    if (CTX->connect_list_index < CTX->connect_list_count) {
         return;
     }
-
-    /* Retries exhausted for this AP — advance to next */
-    CTX->connect_retry = 0;
-    CTX->connect_list_index++;
-
-    if (CTX->connect_list_index < CTX->connect_list_count) {
-        ESP_LOGD(TAG, "Advancing to AP #%u: %s",
-                 CTX->connect_list_index + 1,
-                 CTX->connect_list[CTX->connect_list_index].ssid);
+    CTX->connect_list_index = 0;
+    CTX->connect_retry++;
+    if (CTX->connect_retry < CTX->config.max_connect_attempts) {
         return;
     }
 
@@ -399,13 +402,11 @@ static void on_disconnect(void)
         strncpy(CTX->last_connected_ssid, CTX->conn_info.ssid,
                 sizeof(CTX->last_connected_ssid) - 1);
         CTX->last_connected_ssid[sizeof(CTX->last_connected_ssid) - 1] = '\0';
-        memcpy(CTX->last_connected_bssid, CTX->conn_info.bssid, 6);
 
         wifi_mgr_state_set(WIFI_MGR_STATE_RESCAN_ONCE);
     } else {
         /* Not from CONNECTED — full scan cycle */
         CTX->last_connected_ssid[0] = '\0';
-        memset(CTX->last_connected_bssid, 0, 6);
 
         wifi_mgr_state_set(WIFI_MGR_STATE_SCANNING);
         wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
@@ -433,9 +434,9 @@ static void on_prov_done(void)
 
     /* The connection is confirmed (NETWORK_PROV_WIFI_CRED_SUCCESS), so the
      * held credential is now proven and may enter ap_records. It gets
-     * use_count = max + 1 inside ap_records_add() and is tried first next
-     * time. The BSSID is the AP actually joined (zeros if the SSID did not
-     * match); it is only used as a lock when seen in a fresh scan. */
+     * use_count = max + 1 inside ap_records_add(), which only decides between
+     * equal signals. The BSSID is the AP actually joined (zeros if the SSID
+     * did not match); it is only used as a lock when seen in a fresh scan. */
     if (CTX->held_confirmed) {
         static const uint8_t zero_bssid[6] = {0};
         const uint8_t *bssid = memcmp(CTX->held_bssid, zero_bssid, 6) != 0
@@ -855,12 +856,9 @@ static bool on_tw_expired(void)
 /**
  * @brief Process scan results in RESCAN_ONCE state.
  *
- * Checks for the last connected AP (BSSID preferred over SSID).
- * If found: populates connect_list with one entry and calls connect_attempt().
- * If not found: returns to SCANNING.
- *
- * State guard: if state is no longer RESCAN_ONCE when this runs (e.g. because
- * wifi_mgr_start_ble_provisioning() was called), the result is a no-op.
+ * Ranks the stored networks in range, with preference for the last one (see
+ * wifi_mgr_scan_build_connect_list()), and continues in TW_ACTIVE, which walks
+ * the list. If none is in range: returns to SCANNING.
  */
 static void on_rescan_once_result(void)
 {
@@ -881,68 +879,21 @@ static void on_rescan_once_result(void)
     esp_wifi_scan_get_ap_records(&actual, scan_buf);
     count = actual;
 
-    /* BSSID-preference matching: prefer exact BSSID match when non-zero;
-     * fall back to SSID to handle BSSID changes (roaming, hardware swap). */
-    static const uint8_t zero_bssid[6] = {0};
-    bool bssid_available = (memcmp(CTX->last_connected_bssid, zero_bssid, 6) != 0);
-    int  bssid_match_idx = -1;
-    int  ssid_match_idx  = -1;
+    const uint8_t known_count =
+        wifi_mgr_scan_build_connect_list(scan_buf, count, CTX->last_connected_ssid);
+    CTX->last_connected_ssid[0] = '\0';
 
-    for (uint16_t j = 0; j < count; j++) {
-        if (bssid_available &&
-            memcmp(scan_buf[j].bssid, CTX->last_connected_bssid, 6) == 0) {
-            bssid_match_idx = (int)j;
-            break; /* exact BSSID match wins unconditionally */
-        }
-        if (ssid_match_idx == -1 &&
-            strcmp((char *)scan_buf[j].ssid, CTX->last_connected_ssid) == 0) {
-            ssid_match_idx = (int)j;
-            /* Continue — a BSSID match later in the buffer takes priority. */
-        }
-    }
-
-    int match_idx = (bssid_match_idx >= 0) ? bssid_match_idx : ssid_match_idx;
-
-    if (match_idx == -1) {
-        ESP_LOGD(TAG, "RESCAN_ONCE: last AP '%s' not found — returning to SCANNING",
-                 CTX->last_connected_ssid);
-        CTX->last_connected_ssid[0] = '\0';
-        memset(CTX->last_connected_bssid, 0, 6);
+    if (known_count == 0) {
+        ESP_LOGD(TAG, "RESCAN_ONCE: no stored network in range — returning to SCANNING");
         wifi_mgr_state_set(WIFI_MGR_STATE_SCANNING);
         wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
         return;
     }
 
-    /* AP found — look up full credential (including password) from ap_records */
-    ap_info_t ap;
-    int idx;
-    esp_err_t ret = ap_records_find_by_ssid(CTX->last_connected_ssid, &ap, &idx);
-    if (ret != ESP_OK) {
-        /* Credential removed while we were scanning — fall to SCANNING */
-        ESP_LOGW(TAG, "RESCAN_ONCE: AP '%s' found in scan but not in ap_records",
-                 CTX->last_connected_ssid);
-        wifi_mgr_state_set(WIFI_MGR_STATE_SCANNING);
-        wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
-        return;
-    }
-
-    /* BSSID lock only if that BSSID was in this scan (see wifi_mgr_scan.c). */
-    if (bssid_match_idx < 0 ||
-        memcmp(ap.bssid, scan_buf[bssid_match_idx].bssid, 6) != 0) {
-        memset(ap.bssid, 0, sizeof(ap.bssid));
-    }
-
-    /* Populate connect_list with this single AP and start connecting */
-    CTX->connect_list[0]    = ap;
-    CTX->connect_list_count = 1;
-    CTX->connect_list_index = 0;
-    CTX->connect_retry      = 0;
-
-    ESP_LOGD(TAG, "RESCAN_ONCE: AP '%s' found (%s match) — connecting",
-             CTX->last_connected_ssid,
-             (bssid_match_idx >= 0) ? "BSSID" : "SSID");
-
-    wifi_mgr_connect_attempt();
+    wifi_mgr_tw_window_reset();
+    CTX->tw_known_seen = true;
+    xTimerStart(CTX->tw_timer, 0);
+    wifi_mgr_state_set(WIFI_MGR_STATE_TW_ACTIVE);
 }
 
 /* ── Manager task ────────────────────────────────────────────────────────── */
@@ -1039,11 +990,9 @@ static bool release_radio(wifi_mgr_state_t from)
         strncpy(CTX->last_connected_ssid, CTX->conn_info.ssid,
                 sizeof(CTX->last_connected_ssid) - 1);
         CTX->last_connected_ssid[sizeof(CTX->last_connected_ssid) - 1] = '\0';
-        memcpy(CTX->last_connected_bssid, CTX->conn_info.bssid, 6);
     } else if (from != WIFI_MGR_STATE_RESCAN_ONCE &&
                from != WIFI_MGR_STATE_PAUSED) {
         CTX->last_connected_ssid[0] = '\0';
-        memset(CTX->last_connected_bssid, 0, 6);
     }
     CTX->connect_list_count = 0;
     CTX->connect_list_index = 0;
@@ -1300,7 +1249,7 @@ static void manager_task(void *arg)
                 wifi_mgr_connect_attempt();
                 CTX->tw_attempts++;
                 strncpy(CTX->tw_last_ssid,
-                        CTX->connect_list[CTX->connect_list_index].ssid,
+                        CTX->connect_list[CTX->connect_list_index].ap.ssid,
                         sizeof(CTX->tw_last_ssid) - 1);
                 CTX->tw_last_ssid[sizeof(CTX->tw_last_ssid) - 1] = '\0';
 
@@ -1426,7 +1375,6 @@ static void manager_task(void *arg)
                 ESP_LOGW(TAG, "Scan failed in RESCAN_ONCE: %s — returning to SCANNING",
                          esp_err_to_name(ret));
                 CTX->last_connected_ssid[0] = '\0';
-                memset(CTX->last_connected_bssid, 0, 6);
                 wifi_mgr_state_set(WIFI_MGR_STATE_SCANNING);
                 wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
                 continue;
@@ -1454,42 +1402,6 @@ static void manager_task(void *arg)
 
             if (notif & NOTIFY_SCAN_DONE) {
                 on_rescan_once_result();
-
-                /* If connect_list was populated, wait for connect outcome */
-                if (CTX->connect_list_count > 0 &&
-                    wifi_mgr_state_get() == WIFI_MGR_STATE_RESCAN_ONCE) {
-
-                    /* Loop until this attempt has an outcome: leaving early
-                     * would rescan on top of a connection in progress. */
-                    for (;;) {
-                        notif = 0;
-                        xTaskNotifyWait(0, UINT32_MAX, &notif, portMAX_DELAY);
-                        if (notif & (NOTIFY_STOP | NOTIFY_CONNECTED |
-                                     NOTIFY_CONNECT_TIMEOUT |
-                                     NOTIFY_DISCONNECTED)) break;
-                        if (control_pending() ||
-                            wifi_mgr_state_get() != WIFI_MGR_STATE_RESCAN_ONCE) break;
-                    }
-                    if (notif & NOTIFY_STOP)           goto cleanup;
-                    if (notif & NOTIFY_CONNECTED)       { on_connect_success(); continue; }
-                    if (notif & (NOTIFY_DISCONNECTED | NOTIFY_CONNECT_TIMEOUT)) {
-                        /* One attempt only: the last AP may be up but no
-                         * longer usable, and other stored networks must get
-                         * their turn. */
-                        on_connect_failure((notif & NOTIFY_DISCONNECTED)
-                                           ? CTX->disconnect_reason : 0);
-                        CTX->last_connected_ssid[0] = '\0';
-                        memset(CTX->last_connected_bssid, 0, 6);
-                        CTX->connect_list_count = 0;
-                        CTX->connect_list_index = 0;
-                        CTX->connect_retry      = 0;
-                        if (wifi_mgr_state_get() == WIFI_MGR_STATE_RESCAN_ONCE) {
-                            wifi_mgr_state_set(WIFI_MGR_STATE_SCANNING);
-                            wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
-                        }
-                        continue;
-                    }
-                }
                 continue;
             }
 
@@ -1502,7 +1414,6 @@ static void manager_task(void *arg)
             ESP_LOGW(TAG, "Scan watchdog in RESCAN_ONCE — clearing last AP and returning to SCANNING");
             esp_wifi_scan_stop();
             CTX->last_connected_ssid[0] = '\0';
-            memset(CTX->last_connected_bssid, 0, 6);
             wifi_mgr_state_set(WIFI_MGR_STATE_SCANNING);
             wifi_mgr_events_post(WIFI_MGR_EVENT_SCANNING, NULL, 0);
             continue;

@@ -160,6 +160,14 @@ esp_err_t ap_records_find_by_bssid(const uint8_t *bssid, ap_info_t *ap_info, int
 esp_err_t ap_records_increment_use_count(const char *ssid);
 
 /**
+ * @brief Set the BSSID of a stored AP. RAM only; call ap_records_save() to persist.
+ *
+ * @return ESP_OK, ESP_ERR_NOT_FOUND if the SSID is not stored, or
+ *         ESP_ERR_INVALID_ARG / ESP_ERR_INVALID_STATE.
+ */
+esp_err_t ap_records_set_bssid(const char *ssid, const uint8_t *bssid);
+
+/**
  * @brief Remove a credential by SSID.
  *
  * Sets the internal dirty flag so ap_records_save() can close the TOCTOU gap.

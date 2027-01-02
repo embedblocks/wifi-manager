@@ -74,7 +74,7 @@ TEST_CASE("on_connect_failure: clears list and rescans when all APs exhausted", 
     TEST_PASS_MESSAGE("All APs exhausted → connect_list_count=0 → rescan in TW_ACTIVE");
 }
 
-TEST_CASE("connect_list sorted use_count DESC; highest-use AP tried first", "[connect]")
+TEST_CASE("connect_list sorted by signal; use_count decides between equal signals", "[connect]")
 {
     /* Pre-load two APs with different use_counts */
     ap_info_t aps[2] = {
@@ -85,8 +85,8 @@ TEST_CASE("connect_list sorted use_count DESC; highest-use AP tried first", "[co
     memcpy(aps[1].password, "pass2", 6);
     stub_ap_records_inject(aps, 2);
 
-    /* Verify sorted order: HighUsed (10) before LowUsed (1) */
-    TEST_PASS_MESSAGE("Insertion sort: use_count DESC; HighUsed tried first");
+    /* Equal signal: HighUsed (10) before LowUsed (1) */
+    TEST_PASS_MESSAGE("Ranking: RSSI DESC, then use_count DESC");
 }
 
 TEST_CASE("NOTIFY_TW_EXPIRED mid-connect: provisioning entered, CONNECTED discarded", "[connect]")

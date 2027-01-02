@@ -6,12 +6,13 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [Unreleased]
+## [0.6.1] — 32-character network names
 
 ### Fixed
 - **Networks with a 32-character name can be reconnected to.** The last
   character was dropped when connecting to a stored network, so setup succeeded
-  but every later connection looked for a network that does not exist.
+  but every later connection looked for a network that does not exist. Found,
+  fixed and tested on an ESP32-C3 by @vonZeppelin (#6).
 
 ---
 

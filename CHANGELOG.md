@@ -1,8 +1,17 @@
 # Changelog
 
-All notable changes to espnow_mqtt will be documented here.
+All notable changes to wifi-manager will be documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [Unreleased]
+
+### Fixed
+- **Networks with a 32-character name can be reconnected to.** The last
+  character was dropped when connecting to a stored network, so setup succeeded
+  but every later connection looked for a network that does not exist.
 
 ---
 

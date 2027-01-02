@@ -50,7 +50,7 @@ component is designed around those cases.
 |----------|---------------------|
 | ESP32    | Tested              |
 | ESP32-S3 | Expected to work    |
-| ESP32-C3 | Expected to work    |
+| ESP32-C3 | Tested (reconnect to a saved network) |
 | ESP32-C6 | Expected to work    |
 
 ---
@@ -61,14 +61,14 @@ Requires **ESP-IDF v5.5 or later** — tested on v5.5.2 and v6.0.3. Users of
 0.1.x on ESP-IDF v5.5 can move to this version directly.
 
 ```bash
-idf.py add-dependency "embedblocks/wifi-manager^0.6.0"
+idf.py add-dependency "embedblocks/wifi-manager^0.6.1"
 ```
 
 Or in `idf_component.yml`:
 
 ```yaml
 dependencies:
-  embedblocks/wifi-manager: "^0.6.0"
+  embedblocks/wifi-manager: "^0.6.1"
 ```
 
 `espressif/network_provisioning` (the registry replacement for the
